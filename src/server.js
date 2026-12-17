@@ -17,7 +17,7 @@ const replyText = process.env.AUTO_REPLY_TEXT || 'Thanks for your email. I recei
 mkdirSync('data', { recursive: true });
 const db = new Database(path.resolve('data/app.db'));
 db.pragma('journal_mode = WAL');
-db.exec('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), email TEXT NOT NULL, token BLOB NOT NULL); CREATE TABLE IF NOT EXISTS handled (message_id TEXT PRIMARY KEY, handled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);');
+db.exec('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), email TEXT NOT NULL, token BLOB NOT NULL, connected_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS handled (message_id TEXT PRIMARY KEY, handled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);');
 const oauth = new google.auth.OAuth2(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET, process.env.GOOGLE_REDIRECT_URI);
 const app = express();
 const pendingStates = new Map();
@@ -38,7 +38,7 @@ function getAccount() {
   const row = storedAccount();
   if (!row) return null;
   oauth.setCredentials(decrypt(row.token));
-  return { client: oauth, email: row.email };
+  return { client: oauth, email: row.email, connectedAt: row.connected_at };
 }
 const header = (headers, name) => headers.find(h => h.name?.toLowerCase() === name.toLowerCase())?.value || '';
 const b64url = value => Buffer.from(value).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
@@ -50,7 +50,7 @@ async function pollInbox() {
   polling = true;
   try {
     const gmail = google.gmail({ version: 'v1', auth: account.client });
-    const { data } = await gmail.users.messages.list({ userId: 'me', q: 'in:inbox newer_than:2d -from:me', maxResults: 25 });
+    const { data } = await gmail.users.messages.list({ userId: 'me', q: `in:inbox -from:me after:${account.connectedAt}`, maxResults: 100 });
     for (const item of data.messages || []) {
       if (db.prepare('SELECT 1 FROM handled WHERE message_id=?').get(item.id)) continue;
       const { data: message } = await gmail.users.messages.get({ userId: 'me', id: item.id, format: 'metadata', metadataHeaders: ['From', 'Subject', 'Auto-Submitted', 'Precedence', 'List-Id', 'Message-ID', 'References'] });
@@ -105,7 +105,7 @@ app.get('/oauth2callback', async (req, res) => {
     oauth.setCredentials(tokens);
     const gmail = google.gmail({ version: 'v1', auth: oauth });
     const { data } = await gmail.users.getProfile({ userId: 'me' });
-    db.prepare('INSERT INTO settings(id,email,token) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET email=excluded.email, token=excluded.token').run(data.emailAddress, encrypt(tokens));
+    db.prepare('INSERT INTO settings(id,email,token,connected_at) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET email=excluded.email, token=excluded.token, connected_at=excluded.connected_at').run(data.emailAddress, encrypt(tokens), Math.floor(Date.now() / 1000));
     res.redirect('/');
     void pollInbox();
   } catch (error) {
@@ -115,7 +115,7 @@ app.get('/oauth2callback', async (req, res) => {
 });
 app.post('/disconnect', (_req, res) => { db.prepare('DELETE FROM settings WHERE id=1').run(); res.redirect('/'); });
 app.get('/health', (_req, res) => res.json({ ok: true, connected: Boolean(storedAccount()) }));
-const server = app.listen(port, () => console.log('Listening on http://localhost:' + port));
+const server = app.listen(port, '127.0.0.1', () => console.log('Listening on http://localhost:' + port));
 setInterval(() => void pollInbox(), pollSeconds * 1000);
 setInterval(() => { for (const [state, expiry] of pendingStates) if (expiry < Date.now()) pendingStates.delete(state); }, 60_000);
 process.on('SIGINT', () => server.close(() => { db.close(); process.exit(0); }));
